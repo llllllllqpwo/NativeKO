@@ -59,7 +59,17 @@ done
 [ -f "$BT/lib/d8.jar" ] || { echo "missing $BT/lib/d8.jar" >&2; exit 1; }
 
 echo "== building native launcher =="
-( cd "$ROOT/platform/native-harness" && ANDROID_NDK_HOME="$NDK" ./build-native.sh )
+# The launcher and the detach helper only change with their C sources, and
+# their binaries are git-ignored build outputs. Reuse them when they are
+# already present so a Lua/script-only change does not need an NDK checkout;
+# set FORCE_NATIVE_BUILD=1 to rebuild unconditionally.
+if [ -z "${FORCE_NATIVE_BUILD:-}" ] \
+   && [ -x "$ROOT/platform/native-harness/koreader-native" ] \
+   && [ -x "$ROOT/platform/native-harness/detach" ]; then
+    echo "== reusing existing launcher binaries (FORCE_NATIVE_BUILD=1 to rebuild) =="
+else
+    ( cd "$ROOT/platform/native-harness" && ANDROID_NDK_HOME="$NDK" ./build-native.sh )
+fi
 
 echo "== building EBC timeout helper =="
 if [ ! -f "$ROOT/platform/native-harness/libnativeko-ebc.so" ]; then
