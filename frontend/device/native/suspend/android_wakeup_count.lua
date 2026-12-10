@@ -26,13 +26,51 @@ local native_dir = os.getenv("KO_NATIVE_DIR") or "/data/local/tmp/nativeko"
 local profile_id = os.getenv("KO_NATIVE_PROFILE_ID") or "notesl"
 local log_path = native_dir .. "/suspend.log"
 
+-- Keep the trace file bounded: a page-interval standby writes a couple of
+-- lines every few seconds while reading, so an unbounded append-only log grows
+-- without limit.  Rotate once at 256 KiB and keep a single previous file.
+local LOG_MAX_BYTES = 256 * 1024
+
 local function log(msg)
     local f = io.open(log_path, "a")
     if f then
-        f:write(os.date("%Y-%m-%d %H:%M:%S"), " ", msg, "\n")
-        f:close()
+        local size = f:seek("end")
+        if size and size > LOG_MAX_BYTES then
+            f:close()
+            f = nil
+            os.remove(log_path .. ".1")
+            os.rename(log_path, log_path .. ".1")
+            f = io.open(log_path, "a")
+        end
+        if f then
+            f:write(os.date("%Y-%m-%d %H:%M:%S"), " ", msg, "\n")
+            f:close()
+        end
     end
-    logger.info("device/native suspend: " .. msg)
+    -- dbg, not info: this must not also go to session.log (the app's stdout)
+    -- on every standby cycle.
+    logger.dbg("device/native suspend: " .. msg)
+end
+
+-- Verbose tracing (lock bookkeeping, wakeup source dumps, unbind chatter) is
+-- opt-in; create /sdcard/koreader26/diag to enable it.
+local diag_next, diag_on
+local DIAG_RECHECK_SECONDS = 60
+local function diag()
+    -- Re-check at most once a minute rather than caching for the life of the
+    -- process: the flag can then be toggled without restarting the session.
+    local now = os.time()
+    if diag_next == nil or now >= diag_next then
+        diag_next = now + DIAG_RECHECK_SECONDS
+        local f = io.open("/sdcard/koreader26/diag", "r")
+        diag_on = f ~= nil
+        if f then f:close() end
+    end
+    return diag_on
+end
+
+local function vlog(msg)
+    if diag() then log(msg) end
 end
 
 local function read_file(path)
@@ -70,6 +108,31 @@ end
 local function write_sysfs(path, value)
     if not path or path == "" then return false end
     return ffiUtil.writeToSysfs(tostring(value), path)
+end
+
+-- Status LED.  Nothing in the stopped Android framework turns it off, and the
+-- kernel keeps the LED classdev enabled across mem, so the power light stays
+-- lit for the whole sleep unless we clear it ourselves.  Read the current
+-- value first so a deliberately disabled LED is restored as-is.
+local led_saved = nil
+
+local function led_node(pw)
+    return pw.led_node or "/sys/class/leds/on_led/brightness"
+end
+
+local function led_off(pw)
+    local node = led_node(pw)
+    local cur = read_file(node)
+    if not cur then return end
+    led_saved = cur
+    write_sysfs(node, "0")
+end
+
+local function led_restore(pw)
+    local node = led_node(pw)
+    local v = led_saved or "1"
+    led_saved = nil
+    write_sysfs(node, v)
 end
 
 local function session_lock(pw)
@@ -113,7 +176,7 @@ local function release_other_locks(pw, keep)
     for name in pairs(names) do
         if name ~= keep then
             if write_sysfs("/sys/power/wake_unlock", name) then
-                log("released lock " .. name)
+                vlog("released lock " .. name)
             end
         end
     end
@@ -137,7 +200,7 @@ local function for_each_unbind(pw, action)
         if driver and dev then
             local path = "/sys/bus/platform/drivers/" .. driver .. "/" .. action
             if write_sysfs(path, dev) then
-                log(action .. " " .. driver .. " " .. dev)
+                vlog(action .. " " .. driver .. " " .. dev)
             else
                 log(action .. " failed for " .. driver .. " " .. dev)
             end
@@ -161,34 +224,69 @@ local function suspend_state(pw)
     return nil
 end
 
-function M.suspend(device, pw, disp, net)
+function M.suspend(device, pw, disp, net, touch_wake, alarm_at)
     local lock = session_lock(pw)
-    log("suspend begin lock=" .. tostring(lock))
+    vlog("suspend begin lock=" .. tostring(lock)
+        .. (touch_wake and " touch_wake" or ""))
 
     -- Wi-Fi is normally brought down before sleeping (bcmdhd's OOB IRQ can
     -- otherwise abort the transition).  Profiles that know the radio cannot
     -- wake the SoC can opt out with wifi_keep_on_suspend.
+    --
+    -- Only pay for the teardown when the radio is actually up: "wifi-suspend"
+    -- is a fork, a full script run and an unconditional `sleep 1`, and this
+    -- path runs once per page turn while reading with Wi-Fi off.
     if pw.wifi_keep_on_suspend ~= true then
-        os.execute(string.format(
-            "sh %s/session.sh --profile %s wifi-suspend >/dev/null 2>&1",
-            native_dir, profile_id))
+        local iface = (net and net.iface) or "wlan0"
+        local link = read_file("/sys/class/net/" .. iface .. "/operstate")
+        if link and link ~= "down" then
+            vlog("wifi up (" .. link .. "), bringing it down")
+            os.execute(string.format(
+                "sh %s/session.sh --profile %s wifi-suspend >/dev/null 2>&1",
+                native_dir, profile_id))
+        end
     end
 
     clear_alarm(pw)
     release_other_locks(pw, lock)
     for_each_unbind(pw, "unbind")
-    os.execute("sync")
+    -- No sync here: this is suspend-to-RAM, so /data stays mounted and cached
+    -- data survives.  Syncing on every page turn just burns time and I/O.
 
     -- The session lock must be dropped last: the wakelock driver refuses
     -- late suspend while any lock is active.
     if lock and lock ~= "" then
         write_sysfs("/sys/power/wake_unlock", lock)
     end
-    log("wake_lock before mem: "
+    vlog("wake_lock before mem: "
         .. (read_file("/sys/power/wake_lock") or ""))
-    log("rtc before mem: " .. (read_file(pw.rtc_alarm or "") or ""))
-    log_wakeup_sources("before mem")
+    vlog("rtc before mem: " .. (read_file(pw.rtc_alarm or "") or ""))
+    if diag() then log_wakeup_sources("before mem") end
+    -- Put the touch controller into deep sleep so its IRQ cannot wake the
+    -- SoC from STR (the driver's own sleep write is compiled out).  The
+    -- driver resume path restores active mode; we also re-assert it below.
+    -- touch_wake (inter-page autostandby) skips this: the kernel fts driver
+    -- then enables gpio_wakeup naturally, so a tap wakes the reader.  The
+    -- matching resume MUST also skip the rebind reset (see M.resume).
+    if not touch_wake and pw.touch_sleep_node and pw.touch_sleep_cmd then
+        write_sysfs(pw.touch_sleep_node, pw.touch_sleep_cmd .. "\n")
+        vlog("touch sleep " .. pw.touch_sleep_cmd)
+    end
     log("request " .. (pw.suspend_state or "mem"))
+    -- Arm the backstop alarm as late as possible: writing /sys/power/state
+    -- blocks, so anything after it never runs while suspended.  A stale alarm
+    -- was cleared earlier in this function, so this is the only pending one.
+    if alarm_at and pw.rtc_alarm and pw.rtc_alarm ~= "" then
+        write_sysfs(pw.rtc_alarm, tostring(alarm_at))
+        vlog("rtc alarm armed " .. tostring(alarm_at)
+            .. " (in " .. (alarm_at - os.time()) .. "s)")
+    end
+    -- Kill the status LED immediately before sleeping: the write to
+    -- /sys/power/state blocks, so this must be the last user-space action.
+    if pw.led_sleep_off ~= false then
+        led_off(pw)
+        vlog("led off " .. led_node(pw))
+    end
 
     local state = suspend_state(pw)
 
@@ -197,8 +295,8 @@ function M.suspend(device, pw, disp, net)
     if lock and lock ~= "" then
         write_sysfs("/sys/power/wake_lock", lock)
     end
-    log("rtc after wake: " .. (read_file(pw.rtc_alarm or "") or ""))
-    log_wakeup_sources("after wake")
+    vlog("rtc after wake: " .. (read_file(pw.rtc_alarm or "") or ""))
+    if diag() then log_wakeup_sources("after wake") end
     clear_alarm(pw)
     if state then
         log("resumed state=" .. tostring(state))
@@ -208,7 +306,57 @@ function M.suspend(device, pw, disp, net)
     return state ~= nil
 end
 
-function M.resume(device, pw, disp, net)
+function M.resume(device, pw, disp, net, touch_wake)
+    -- The FT5426 cannot be woken from deep sleep by an I2C write (it NAKs);
+    -- it needs a >=10ms reset pulse.  The driver's own 1ms pulse is too
+    -- short and its resume re-init is compiled out, so do the full dance:
+    -- unbind (releases the reset GPIO), pulse it via sysfs, bind again.
+    -- touch_wake (inter-page autostandby) never deep-slept the controller,
+    -- so the kernel's own resume_early already restored it: skip the reset
+    -- dance entirely (resetting an active controller is what crashed the
+    -- earlier mismatched experiment).
+    if not touch_wake then
+    if pw.touch_rebind and pw.touch_reset_gpio then
+        local driver, dev = pw.touch_rebind:match("^([^:]+):(.+)$")
+        local g = tostring(pw.touch_reset_gpio)
+        if driver and dev then
+            os.execute(string.format(
+                "echo %s > /sys/bus/i2c/drivers/%s/unbind; " ..
+                "echo %s > /sys/class/gpio/export; " ..
+                "echo out > /sys/class/gpio/gpio%s/direction; " ..
+                "echo 0 > /sys/class/gpio/gpio%s/value; " ..
+                "sleep 0.05; " ..
+                "echo 1 > /sys/class/gpio/gpio%s/value; " ..
+                "sleep 0.3; " ..
+                "echo %s > /sys/class/gpio/unexport; " ..
+                "echo %s > /sys/bus/i2c/drivers/%s/bind",
+                dev, driver, g, g, g, g, g, dev, driver))
+            vlog("touch rebind " .. pw.touch_rebind .. " gpio" .. g)
+            -- unbind invalidated KOReader's evdev fds; reopen them.
+            local ok, err = pcall(function()
+                local ko_compat = require("device/native/ko_compat")
+                -- The 2026 helpers are methods and need the live instance;
+                -- with the 2024 static shape a dot call on the instance is
+                -- equivalent, so one call site covers both trees.
+                local Input = device.input
+                ko_compat.input_teardown(Input)
+                for _, path in ipairs(device.input_device_paths or {}) do
+                    ko_compat.input_open(Input, path)
+                end
+            end)
+            if not ok then
+                log("input reopen failed: " .. tostring(err))
+            end
+        end
+    elseif pw.touch_sleep_node and pw.touch_wake_cmd then
+        write_sysfs(pw.touch_sleep_node, pw.touch_wake_cmd .. "\n")
+        vlog("touch wake " .. pw.touch_wake_cmd)
+    end
+    end -- not touch_wake
+    if pw.led_sleep_off ~= false then
+        led_restore(pw)
+        vlog("led restored")
+    end
     local lock = session_lock(pw)
     if lock and lock ~= "" then
         write_sysfs("/sys/power/wake_lock", lock)
@@ -217,7 +365,13 @@ function M.resume(device, pw, disp, net)
     -- The wake key and touch state can survive the transition; reset the
     -- parser before the resume UI runs.  The queued wake key itself is
     -- filtered by Device's event timestamp check.
-    if device and device.input and device.input.resetState then
+    -- NOT in the touch_wake path: there the controller was never reset, and
+    -- the tap that woke us is already sitting in the evdev queue as a
+    -- down/up pair.  Resetting here would throw the down half away and make
+    -- the waking tap silently do nothing, which is exactly the "first page
+    -- turn does nothing" report.  Device's frame guard already rejects a
+    -- half frame (slot without x/y), so no reset is needed for safety.
+    if not touch_wake and device and device.input and device.input.resetState then
         pcall(function()
             device.input:resetState()
         end)
@@ -233,7 +387,7 @@ function M.resume(device, pw, disp, net)
             log("screen resume failed: " .. tostring(err))
         end
     end
-    log("resume")
+    vlog("resume")
 end
 
 function M.wake(device, pw, disp, net)
