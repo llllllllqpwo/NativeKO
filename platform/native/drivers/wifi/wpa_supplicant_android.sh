@@ -184,10 +184,39 @@ wifi_load() {
     # Bring the SDIO host back first (if suspend unbound it), so the card is
     # detected before the driver module is inserted.
     wifi_host_bind
+    # sunxi-wlan RF power: the NXP card is unpowered at boot; power it and
+    # rescan the SDIO bus so the card exists before moal is inserted.
+    if [ -n "${NET_WIFI_POWER_NODE:-}" ] && [ -e "$NET_WIFI_POWER_NODE" ]; then
+        echo 1 > "$NET_WIFI_POWER_NODE" 2>/dev/null
+        sleep 1
+        if [ -n "${NET_WIFI_SCAN_NODE:-}" ]; then
+            echo 1 > "$NET_WIFI_SCAN_NODE" 2>/dev/null
+        fi
+        sleep 2
+    fi
     if [ -n "${NET_DRIVER_KO:-}" ] && [ ! -d "/sys/module/${NET_DRIVER_MODULE:-none}" ]; then
         # shellcheck disable=SC2086
         insmod "$NET_DRIVER_KO" $NET_DRIVER_ARGS
+        # Firmware download + netdev registration takes a few seconds.
+        _i=0
+        while [ $_i -lt 10 ]; do
+            [ -e "/sys/class/net/${NET_IFACE:-wlan0}" ] && break
+            for _rn in ${NET_IFACE_RENAMES:-}; do
+                [ -e "/sys/class/net/${_rn%%:*}" ] && break 2
+            done
+            sleep 1
+            _i=$((_i + 1))
+        done
     fi
+    # NXP moal without mod_para support names STA mlan0 / P2P wfd0, but the
+    # init supplicant service expects wlan0/p2p0. Rename before starting it.
+    for _rn in ${NET_IFACE_RENAMES:-}; do
+        _old="${_rn%%:*}"; _new="${_rn##*:}"
+        if [ -e "/sys/class/net/$_old" ] && [ ! -e "/sys/class/net/$_new" ]; then
+            ip link set "$_old" down 2>/dev/null
+            ip link set "$_old" name "$_new" 2>/dev/null
+        fi
+    done
     # If unloading had to fall back to unbinding the SDIO functions,
     # rebind them now (if the module was not unloaded, this restores it).
     if [ -f "$WIFI_SDIO_SAVED" ]; then

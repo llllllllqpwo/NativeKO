@@ -1,0 +1,140 @@
+{
+ "id": "shine4-26",
+ "model": "Tolino Shine 4 (KOReader 2026)",
+ "_notes": "Side-by-side profile for the KOReader 2026 package (com.nativeko26). Hardware data is identical to shine4; only the user-data paths, the session binary name and the wake-lock name are separated so the two installs cannot touch each other. DATA_DIR->/sdcard/koreader26, HOME_DIR->/sdcard/Books26 (the .sdr sidecars of the two readers would otherwise overwrite each other's reading progress).",
+ "match": {
+  "product": "E60P74",
+  "brand": "Tolino"
+ },
+ "display": {
+  "fb": "/dev/graphics/fb0",
+  "blank": "/sys/class/graphics/fb0/blank",
+  "backend": "sunxi",
+  "portrait": true,
+  "boot_rota": 0,
+  "touch_rotation": 0,
+  "dpi": 300,
+  "can_hw_invert": false,
+  "can_hw_dither": false,
+  "needs_refresh_after_resume": true
+ },
+ "input": {
+  "devices": [
+   "/dev/input/event0",
+   "/dev/input/event1",
+   "/dev/input/event3"
+  ],
+  "keys": {
+   "116": "Power",
+   "158": "Back"
+  },
+  "quirks": [
+   "power_down_only",
+   "touch_swap_xy",
+   "touch_invert_x"
+  ],
+  "touch_max_x": 1447,
+  "touch_max_y": 1071
+ },
+ "power": {
+  "battery_capacity": "/sys/class/power_supply/battery/capacity",
+  "battery_status": "/sys/class/power_supply/battery/status",
+  "frontlight": "/sys/class/leds/aw99703-bl_FL1/brightness",
+  "frontlight_warm": "/sys/class/leds/aw99703-bl_FL2/brightness",
+  "fl_warmth_min": 0,
+  "fl_warmth_max": 100,
+  "fl_warmth_inverted": false,
+  "fl_min": 0,
+  "fl_max": 2047,
+  "model": "android_wakeup_count",
+  "suspend_state": "mem",
+  "suspend_fallback": "freeze",
+  "suspend_wait_timeout": 8,
+  "wake_lock_name": "nativeko26",
+  "wake_unlock": [
+   "PowerManagerService.Display",
+   "PowerManagerService.WakeLocks",
+   "KeyEvents"
+  ],
+  "rtc_alarm": "/sys/class/rtc/rtc0/wakealarm",
+  "wifi_keep_on_suspend": false,
+  "touch_sleep_node": "/sys/bus/i2c/devices/0-0038/fts_rw_reg",
+  "touch_sleep_cmd": "a503",
+  "touch_rebind": "fts_ts:0-0038",
+  "touch_reset_gpio": "38",
+  "_fl_note": "Dual-channel direct mix: FL1=cold FL2=warm, brightness 0..2047 each. NEVER write color: vendor color_set calls x2_percentage(percentage) but percentage is never assigned (always 0 -> light off), and color index >max_color(10) reads the percent table out of bounds (garbage/crash)."
+ },
+ "network": {
+  "manage": true,
+  "start_on_boot": false,
+  "iface": "wlan0",
+  "backend": "wpa_supplicant_android",
+  "ctrl_dir": "/dev/socket",
+  "service": "wpa_supplicant",
+  "dhcp_service": "",
+  "dhcp_cmd": "",
+  "dhcp_flags": "",
+  "driver_module": "moal",
+  "driver_ko": "/vendor/modules/moal.ko",
+  "driver_args": "fw_name=sdiouart8987_combo_v0.bin drv_mode=7 ps_mode=2 auto_ds=2 cfg80211_wext=0xf cal_data_cfg=none",
+  "android_props": true,
+  "service_prop": "init.svc.wpa_supplicant",
+  "ctrl_interface": "/dev/socket/wpa_wlan0",
+  "wpa_global": true,
+  "wifi_power_node": "/sys/class/misc/sunxi-wlan/rf-ctrl/power_state",
+  "wifi_scan_node": "/sys/class/misc/sunxi-wlan/rf-ctrl/scan_device",
+  "iface_renames": [
+   "mlan0:wlan0",
+   "wfd0:p2p0"
+  ],
+  "dhcp_kind": "udhcpc",
+  "dhcp_busybox": "/data/adb/magisk/busybox",
+  "selinux_allow": [
+   "allow hal_wifi_supplicant_default magisk unix_dgram_socket sendto",
+   "allow hal_wifi_supplicant_default socket_device sock_file write",
+   "allow hal_wifi_supplicant_default socket_device sock_file read",
+   "allow hal_wifi_supplicant_default socket_device sock_file open"
+  ],
+  "dns": [
+   "223.5.5.5",
+   "1.1.1.1"
+  ],
+  "wpa_ifname": "wlan0",
+  "_note": "ctrl_interface /dev/socket/wpa_wlan0 is the GLOBAL socket (-g@android:wpa_wlan0); interface commands need IFNAME= prefix -> wpa_global=true. Per-interface sockets live at /data/vendor/wifi/wpa/spckets/<iface> (vendor typo). SELinux: supplicant must write KOReader client sockets in /dev/socket (socket_device)."
+ },
+ "host": {
+  "backend": "android_init",
+  "stop": [
+   "surfaceflinger",
+   "zygote",
+   "netd",
+   "wificond",
+   "wifi_hal_legacy",
+   "bluetooth-1-0",
+   "sensors-hal-1-0"
+  ],
+  "start": [
+   "surfaceflinger",
+   "zygote",
+   "netd",
+   "wificond",
+   "wifi_hal_legacy",
+   "bluetooth-1-0",
+   "sensors-hal-1-0"
+  ],
+  "governor_native": "interactive",
+  "governor_fallback": "conservative"
+ },
+ "paths": {
+  "data_dir": "/sdcard/koreader26",
+  "home_dir": "/sdcard/Books26",
+  "native_bin": "koreader-native26"
+ },
+ "tools": {
+  "ip": "/system/bin/ip",
+  "ping": "/system/bin/ping",
+  "setsid": "/system/bin/toybox setsid",
+  "getprop": "getprop",
+  "busybox": "/system/bin/toybox"
+ }
+}

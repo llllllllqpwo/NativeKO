@@ -141,6 +141,9 @@ def main():
         "NET_DRIVER_KO": net.get("driver_ko", ""),
         "NET_DRIVER_ARGS": net.get("driver_args", ""),
         "NET_ANDROID_PROPS": "1" if net.get("android_props") else "0",
+        "NET_WIFI_POWER_NODE": net.get("wifi_power_node", ""),
+        "NET_WIFI_SCAN_NODE": net.get("wifi_scan_node", ""),
+        "NET_IFACE_RENAMES": " ".join(net.get("iface_renames", [])),
         "NET_SDIO_HOST_DRIVER": net.get("sdio_host_driver", ""),
         "NET_SDIO_HOST_DEVICE": net.get("sdio_host_device", ""),
         "NET_SUSPEND_UNLOAD": "1" if net.get("suspend_unload") else "0",
@@ -159,6 +162,9 @@ def main():
 
         "DATA_DIR": paths.get("data_dir", ""),
         "HOME_DIR": paths.get("home_dir", ""),
+        # Basename of the session launcher. Two packages may coexist on the
+        # same device; a distinct name keeps pidof/kill unambiguous.
+        "NATIVE_BIN": paths.get("native_bin", ""),
     }
 
     with open(os.path.join(outdir, "profile.env"), "w", encoding="utf-8") as f:
