@@ -1,10 +1,20 @@
 # NativeKO
 
+> **本仓库是 [SilentInt/NativeKO](https://github.com/SilentInt/NativeKO) 的一个
+> 下游分支**，在 `ff66c36`（上游 2026-11-23 的 `main`）之上，增加了第四台
+> 参考实现：**Tolino Shine 4（E60P74，Allwinner sun8iw15 / B300）**，以及它
+> 需要的页间 AUTOSTANDBY（STR）、sunxi 帧缓冲绑定、`com.nativeko26` 并行安装
+> 包。上游的框架、profile 机制、K103 / NoteSL / T65A 参考实现一处未改。
+>
+> 移植细节与实测数据见 [`platform/native/SHINE4.md`](platform/native/SHINE4.md)。
+> 授权仍是上游的 **AGPLv3**（见 [`COPYING`](COPYING)），本分支的改动同样以
+> AGPLv3 提供。
+
 **一个“原生 KOReader 移植框架 + 参考机型实现”的项目。**
 
 NativeKO 不是给某一台设备写死的 App：核心是一套 profile/driver 驱动的移植
 框架，`platform/native/profiles/` 里的每个 profile 描述一台设备。当前带三个
-参考实现：
+上游参考实现：
 
 - **博阅 Likebook Alita（K103）**：RK3368、Android 8.1、1872×1404 EBC
   直显（8bpp + 5-bit 灰度）、双色温前光、硬件 suspend、原生 Wi-Fi/DNS；
@@ -12,6 +22,13 @@ NativeKO 不是给某一台设备写死的 App：核心是一套 profile/driver 
   Wi-Fi 跨 suspend 保持电源（避免 bcmdhd/SDIO resume panic）；注意 K103 与
   NoteSL 是两台不同设备；
 - **Likebook T65A**：i.MX6 EPDC，screensaver-only 示例。
+
+本分支另加第四台：
+
+- **Tolino Shine 4（E60P74）**：Allwinner sun8iw15/B300、Android 8.1 已 root、
+  1072×1448 EBC 直显、单色温双通道前光（aw99703）、**页间 AUTOSTANDBY
+  进 STR（点屏即醒）+ 电源键真挂起**、`com.nativeko26` 与旧包并行安装；
+  见 [`platform/native/SHINE4.md`](platform/native/SHINE4.md)。
 
 你可以保留框架，替换 profile 和少量平台驱动，把它移植到其他电子墨水设备；
 具体步骤见 [`platform/native/PORTING.md`](platform/native/PORTING.md)，
