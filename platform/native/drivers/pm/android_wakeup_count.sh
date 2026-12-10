@@ -26,15 +26,25 @@ pm_start() {
             "$base"|"$base"-*)
                 echo "$name" > /sys/power/wake_unlock 2>/dev/null ;;
             PowerManagerService.*|KeyEvents)
-                echo "$name" > /sys/power/wake_unlock 2>/dev/null ;;
+                # Only reclaim framework locks when the framework is actually
+                # stopped. In --no-stop mode Android still owns these locks;
+                # dropping them behind PowerManagerService's back can force a
+                # suspend/resume cycle on a live system.
+                if [ "${STOP_FRAMEWORK:-1}" = "1" ]; then
+                    echo "$name" > /sys/power/wake_unlock 2>/dev/null
+                fi ;;
         esac
     done
 
     # A stale RTC alarm keeps an alarm wake lock and can abort suspend.
-    [ -n "${PWR_RTC_ALARM:-}" ] && [ -w "$PWR_RTC_ALARM" ] && \
-        echo 0 > "$PWR_RTC_ALARM" 2>/dev/null
+    # Only clear it when the framework is stopped; otherwise it holds
+    # Android's AlarmManager wakeups.
+    if [ "${STOP_FRAMEWORK:-1}" = "1" ]; then
+        [ -n "${PWR_RTC_ALARM:-}" ] && [ -w "$PWR_RTC_ALARM" ] && \
+            echo 0 > "$PWR_RTC_ALARM" 2>/dev/null
+    fi
 
-    echo "$(date) pm_start lock=$LOCK" >> "$NATIVE_DIR/suspend.log" 2>/dev/null
+    echo "$(date) pm_start lock=$LOCK stop_framework=${STOP_FRAMEWORK:-1}" >> "$NATIVE_DIR/suspend.log" 2>/dev/null
 }
 
 pm_stop() {

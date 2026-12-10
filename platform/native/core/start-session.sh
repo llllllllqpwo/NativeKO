@@ -13,7 +13,7 @@
 set -u
 
 _native_dir="${0%/*}"
-[ "$_native_dir" = "$0" ] && _native_dir="."
+[ "$_native_dir" = "$0" ] && _native_dir="$(pwd)"
 NATIVE_DIR="${KO_NATIVE_DIR:-$_native_dir}"
 PROFILE="${1:-${KO_NATIVE_PROFILE_ID:-notesl}}"
 LOG="${KO_SESSION_LOG:-$NATIVE_DIR/session.log}"
@@ -40,11 +40,13 @@ fi
 # down when the adb/SuperSU session exits.  Fall back to setsid when the
 # helper is not installed (older deployments).
 DETACH="$NATIVE_DIR/detach"
+_no_stop=
+[ "${KO_NATIVE_NO_STOP:-0}" = "1" ] && _no_stop=--no-stop
 if [ -x "$DETACH" ]; then
-    "$DETACH" sh "$NATIVE_DIR/session.sh" --profile "$PROFILE" \
+    "$DETACH" sh "$NATIVE_DIR/session.sh" --profile "$PROFILE" $_no_stop \
         >"$LOG" 2>&1 </dev/null
 else
-    "$BB" setsid sh "$NATIVE_DIR/session.sh" --profile "$PROFILE" \
+    "$BB" setsid sh "$NATIVE_DIR/session.sh" --profile "$PROFILE" $_no_stop \
         >"$LOG" 2>&1 </dev/null &
 fi
 

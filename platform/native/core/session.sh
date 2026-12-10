@@ -14,6 +14,26 @@
 
 set -u
 
+# Move this session out of the caller's Android app/shell memory cgroup before
+# we stop the framework.  Otherwise the cgroup teardown that follows an app or
+# adb-shell exit can SIGKILL the detached child even after setsid/double-fork.
+echo "session.sh: cgroup before: $(cat /proc/self/cgroup 2>/dev/null)" >&2
+for _cg in /dev/memcg/system /dev/cpuset/system-background; do
+    if [ -w "$_cg/tasks" ]; then
+        echo $$ > "$_cg/tasks" 2>/dev/null && break
+    fi
+done
+unset _cg
+echo "session.sh: cgroup after:  $(cat /proc/self/cgroup 2>/dev/null)" >&2
+
+# Keep the native session out of Android's low-memory killer.  The reader holds
+# a large Lua/ffi working set on a 1 GB device; LMK must not kill it while the
+# Android framework is still alive.
+if [ -w /proc/self/oom_score_adj ]; then
+    echo -1000 > /proc/self/oom_score_adj 2>/dev/null || true
+fi
+echo "session.sh: oom_score_adj=$(cat /proc/self/oom_score_adj 2>/dev/null)" >&2
+
 # `dirname` is not available in the Android 4.4 toolbox; use the shell built-in.
 _native_dir="${0%/*}"
 [ "$_native_dir" = "$0" ] && _native_dir="."
@@ -76,7 +96,7 @@ fi
 KO_NATIVE_WAKE_LOCK="${PWR_WAKE_LOCK_NAME:-nativeko}-$$"
 export KO_NATIVE_WAKE_LOCK
 
-BIN="${KO_NATIVE_BIN:-${KO_T65A_BIN:-$NATIVE_DIR/koreader-native}}"
+BIN="${KO_NATIVE_BIN:-${KO_T65A_BIN:-$NATIVE_DIR/${NATIVE_BIN:-koreader-native}}}"
 WIFI_BOOT_PID=""
 JOURNAL="$NATIVE_DIR/session.journal"
 GOV_SAVE="$NATIVE_DIR/original_governors"
@@ -90,6 +110,9 @@ else
 fi
 export KO_HOME KO_DATA_DIR
 export KO_NATIVE_DIR="$NATIVE_DIR"
+# User fonts live in <data dir>/fonts (KOReader scans EXT_FONT_DIR on non-Android
+# platforms; the Android launcher normally sets this, the native path must too).
+export EXT_FONT_DIR="$KO_DATA_DIR/fonts"
 export KO_NATIVE_PROFILE="$PROFILE_LUA"
 export KO_NATIVE_PROFILE_ID="$PROFILE_ID"
 
@@ -230,13 +253,18 @@ full_restore() {
         wait "$WIFI_BOOT_PID" 2>/dev/null
         WIFI_BOOT_PID=""
     fi
-    [ -n "$WIFI_DRIVER" ] && wifi_down
+    # In --no-stop mode Android keeps owning Wi-Fi; do not tear it down.
+    if [ "${STOP_FRAMEWORK:-1}" = "1" ]; then
+        [ -n "$WIFI_DRIVER" ] && wifi_down
+    fi
     unblank_display
     HOST_STOPPED=1
     host_post_exit
     # If suspend unloaded the Wi-Fi driver, leave it loaded for the Android
     # framework that is about to come back.
-    [ -n "$WIFI_DRIVER" ] && wifi_load
+    if [ "${STOP_FRAMEWORK:-1}" = "1" ]; then
+        [ -n "$WIFI_DRIVER" ] && wifi_load
+    fi
     pm_stop
     rm -f "$JOURNAL"
 }
@@ -290,8 +318,11 @@ echo "$PROFILE_ID $$" > "$JOURNAL"
 # framework wake lock may be released as it stops.
 pm_start
 host_pre_start
-prepare_display
-set_native_governor
+echo "session.sh: KO_NATIVE_SAFE=${KO_NATIVE_SAFE:-0}" >&2
+if [ "${KO_NATIVE_SAFE:-0}" != "1" ]; then
+    prepare_display
+    set_native_governor
+fi
 if [ "$NET_MANAGE" = "1" ] && [ "$NET_START_ON_BOOT" = "1" ]; then
     # Start the radio without blocking KOReader startup on a missing carrier
     # or DHCP lease; full_restore kills it if the session exits mid-startup.
