@@ -16,8 +16,11 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
+import java.util.zip.CRC32;
 import java.util.zip.ZipEntry;
+import java.util.zip.ZipFile;
 import java.util.zip.ZipInputStream;
+import java.util.Enumeration;
 
 /**
  * NativeKO: one-tap launcher for the native (framebuffer/evdev) KOReader
@@ -34,7 +37,7 @@ public class MainActivity extends Activity {
     private static final String TAG = "NativeKO";
 
     /** Bump this whenever the embedded assets change. */
-    private static final String ASSET_VERSION = "37";
+    private static final String ASSET_VERSION = "64";
 
     private TextView status;
     private final Handler handler = new Handler();
@@ -123,6 +126,12 @@ public class MainActivity extends Activity {
                 extractedFiles = 0;
                 extractZipAsset("ko.zip", koDir);
                 extractZipAsset("native.zip", nativeDir);
+                try {
+                    Process sync = new ProcessBuilder("sync").start();
+                    sync.waitFor();
+                } catch (Exception e) {
+                    Log.w(TAG, "sync failed", e);
+                }
                 writeText(marker, ASSET_VERSION);
             } catch (IOException e) {
                 Log.e(TAG, "extract failed", e);
@@ -135,6 +144,11 @@ public class MainActivity extends Activity {
         // runs as root and still needs a set x bit to exec/mmap PROT_EXEC.
         File bin = new File(nativeDir, "koreader-native");
         if (!bin.isFile()) {
+            // Side-by-side packages ship the launcher under a distinct name
+            // (profile paths.native_bin) so pidof/kill stay unambiguous.
+            bin = new File(nativeDir, "koreader-native26");
+        }
+        if (!bin.isFile()) {
             setStatus("启动器缺失：" + bin);
             return;
         }
@@ -142,6 +156,9 @@ public class MainActivity extends Activity {
         String[] scripts = { "run-native.sh", "restore-android.sh",
                 "session.sh", "start-session.sh", "detach",
                 "drivers/wifi/udhcpc.sh" };
+        // The Android app tree uses files/sdcv as the sdcv launcher; it is
+        // packaged as a regular executable copy, not under ko/libs.
+        new File(koDir, "sdcv").setExecutable(true, false);
         for (String s : scripts) {
             new File(nativeDir, s).setExecutable(true, false);
         }
@@ -153,6 +170,17 @@ public class MainActivity extends Activity {
                 }
             }
         }
+        // File.setExecutable() left koreader-native at 0600 on the Shine 4,
+        // so the root session could not exec it ("Permission denied"). Force
+        // the bits through su, which always succeeds on the app's own files.
+        StringBuilder cx = new StringBuilder("chmod 711 '")
+                .append(bin.getAbsolutePath()).append("'");
+        for (String s : scripts) {
+            cx.append(" '").append(new File(nativeDir, s).getAbsolutePath()).append("'");
+        }
+        cx.append(" '").append(new File(koDir, "sdcv").getAbsolutePath()).append("'");
+        runSu(cx.toString());
+        runSu("chmod 755 '" + new File(koDir, "libs").getAbsolutePath() + "'/*.so");
 
         setStatus("正在启动 Native KOReader…");
         // The build script writes the device profile id next to the scripts;
@@ -181,7 +209,7 @@ public class MainActivity extends Activity {
             setStatus("启动失败：\n" + out);
             return;
         }
-        setStatus("正在启动 Native KOReader…\n\n屏幕即将切换，请稍候。");
+        setStatus("正在启动原生接管（v48：停 Android 框架，KOReader 独占墨水屏省电）…\n\n退出 KOReader 后自动恢复 Android。");
     }
 
     /**
@@ -190,13 +218,14 @@ public class MainActivity extends Activity {
      * AssetManager streams, and keeps the APK compressed.
      */
     private void extractZipAsset(String assetName, File destRoot) throws IOException {
-        AssetManager am = getAssets();
-        InputStream raw = new BufferedInputStream(am.open(assetName), 128 * 1024);
-        ZipInputStream zin = new ZipInputStream(raw);
-        byte[] buf = new byte[128 * 1024];
+        File tmpZip = new File(getCacheDir(), assetName + ".pack");
+        copyAsset(assetName, tmpZip);
+
+        ZipFile zf = new ZipFile(tmpZip);
         try {
-            ZipEntry entry;
-            while ((entry = zin.getNextEntry()) != null) {
+            Enumeration<? extends ZipEntry> entries = zf.entries();
+            while (entries.hasMoreElements()) {
+                ZipEntry entry = entries.nextElement();
                 String name = entry.getName();
                 if (name.contains("..")) {
                     continue;
@@ -210,16 +239,36 @@ public class MainActivity extends Activity {
                 if (parent != null && !parent.isDirectory() && !parent.mkdirs()) {
                     throw new IOException("cannot create " + parent);
                 }
-                FileOutputStream fos = new FileOutputStream(out);
+                File tmp = new File(out.getAbsolutePath() + ".part");
+                tmp.delete();
+                InputStream in = new BufferedInputStream(zf.getInputStream(entry), 128 * 1024);
+                FileOutputStream fos = new FileOutputStream(tmp);
+                CRC32 crc = new CRC32();
+                long total = 0;
                 try {
+                    byte[] buf = new byte[128 * 1024];
                     int n;
-                    while ((n = zin.read(buf)) > 0) {
+                    while ((n = in.read(buf)) > 0) {
                         fos.write(buf, 0, n);
+                        crc.update(buf, 0, n);
+                        total += n;
+                    }
+                    if (total != entry.getSize()) {
+                        throw new IOException("short extract " + name + ": " + total + "/" + entry.getSize());
+                    }
+                    if (crc.getValue() != entry.getCrc()) {
+                        throw new IOException("CRC mismatch " + name);
                     }
                 } finally {
-                    fos.close();
+                    try { fos.close(); } catch (IOException ignored) { }
+                    try { in.close(); } catch (IOException ignored) { }
                 }
-                zin.closeEntry();
+                if (!tmp.renameTo(out)) {
+                    out.delete();
+                    if (!tmp.renameTo(out)) {
+                        throw new IOException("cannot install " + out);
+                    }
+                }
 
                 extractedFiles++;
                 if ((extractedFiles % 200) == 0) {
@@ -227,7 +276,24 @@ public class MainActivity extends Activity {
                 }
             }
         } finally {
-            zin.close();
+            zf.close();
+            tmpZip.delete();
+        }
+    }
+
+    private void copyAsset(String assetName, File dst) throws IOException {
+        InputStream in = new BufferedInputStream(getAssets().open(assetName), 128 * 1024);
+        FileOutputStream out = new FileOutputStream(dst);
+        try {
+            byte[] buf = new byte[128 * 1024];
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                out.write(buf, 0, n);
+            }
+            out.getFD().sync();
+        } finally {
+            try { out.close(); } catch (IOException ignored) { }
+            try { in.close(); } catch (IOException ignored) { }
         }
     }
 

@@ -5,3 +5,10 @@ platform/android/nativeko/.build/
 platform/android/nativeko/NativeKO.apk
 platform/android/nativeko/*.idsig
 platform/android/nativeko/nativeko.keystore
+
+# side-by-side 2026 package (com.nativeko26)
+platform/android/nativeko26/NativeKO26.apk
+platform/android/nativeko26/*.idsig
+platform/android/nativeko26/.build/
+nativeko26-stage.tar
+*.stage.tar
