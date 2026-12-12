@@ -282,7 +282,16 @@ case "$ACTION" in
         exit 0
         ;;
     wifi-up)   wifi_up; exit $? ;;
-    wifi-down) wifi_down; exit $? ;;
+    wifi-down)
+        wifi_down
+        # "Only power the card while Wi-Fi is wanted": drop the driver and the
+        # SDIO supply, otherwise an off-but-loaded card burns current in every
+        # page-interval suspend.  wifi-up powers and reloads it again.
+        if [ "${NET_POWER_OFF_ON_DOWN:-0}" = "1" ] && [ -n "$WIFI_DRIVER" ]; then
+            wifi_unload
+        fi
+        exit 0
+        ;;
     wifi-load)   wifi_load; exit $? ;;
     wifi-unload) wifi_unload; exit $? ;;
     wifi-suspend) wifi_suspend; exit $? ;;
@@ -318,6 +327,14 @@ echo "$PROFILE_ID $$" > "$JOURNAL"
 # framework wake lock may be released as it stops.
 pm_start
 host_pre_start
+# Wi-Fi is not wanted in a session that does not autostart it (and the
+# stale-journal restore above leaves the driver loaded for the framework), so
+# drop the driver and the card's supply: a powered-but-idle card burns current
+# through every page-interval suspend.
+if [ "${NET_POWER_OFF_ON_DOWN:-0}" = "1" ] && [ "$NET_START_ON_BOOT" != "1" ] && [ -n "$WIFI_DRIVER" ]; then
+    wifi_down
+    wifi_unload
+fi
 echo "session.sh: KO_NATIVE_SAFE=${KO_NATIVE_SAFE:-0}" >&2
 if [ "${KO_NATIVE_SAFE:-0}" != "1" ]; then
     prepare_display

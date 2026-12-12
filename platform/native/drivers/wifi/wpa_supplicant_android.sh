@@ -165,9 +165,14 @@ WIFI_SDIO_SAVED="$WIFI_STATE_DIR/wifi_sdio_unbound"
 WIFI_HOST_SAVED="$WIFI_STATE_DIR/wifi_host_unbound"
 
 wifi_host_bind() {
-    [ -n "${NET_SDIO_HOST_DEVICE:-}" ] && [ -f "$WIFI_HOST_SAVED" ] || return 0
-    echo "$NET_SDIO_HOST_DEVICE" > \
-        "/sys/bus/platform/drivers/${NET_SDIO_HOST_DRIVER:-sdhci}/bind" 2>/dev/null
+    # Bind whenever the controller exists but is not currently driven, instead
+    # of trusting a marker file: an unbind done outside this script must not
+    # leave Wi-Fi unable to come back.
+    [ -n "${NET_SDIO_HOST_DEVICE:-}" ] || return 0
+    [ -e "/sys/bus/platform/devices/$NET_SDIO_HOST_DEVICE" ] || return 0
+    _drv="/sys/bus/platform/drivers/${NET_SDIO_HOST_DRIVER:-sdhci}"
+    [ -e "$_drv/$NET_SDIO_HOST_DEVICE" ] && return 0
+    echo "$NET_SDIO_HOST_DEVICE" > "$_drv/bind" 2>/dev/null || return 0
     rm -f "$WIFI_HOST_SAVED"
     sleep 1
 }
@@ -175,6 +180,14 @@ wifi_host_bind() {
 wifi_host_unbind() {
     [ -n "${NET_SDIO_HOST_DEVICE:-}" ] || return 0
     [ -e "/sys/bus/platform/devices/$NET_SDIO_HOST_DEVICE" ] || return 0
+    # Never pull the controller out from under a still-loaded driver: the card
+    # would vanish mid-operation and the module wedges (refcnt pinned at 1,
+    # later loads read "Fail to read mp_regs").
+    if [ -n "${NET_DRIVER_MODULE:-}" ] && [ -d "/sys/module/$NET_DRIVER_MODULE" ]; then
+        echo "wifi_host_unbind: $NET_DRIVER_MODULE still loaded, host left bound" \
+            >>"$NET_DHCP_LOG" 2>/dev/null
+        return 0
+    fi
     echo "$NET_SDIO_HOST_DEVICE" > \
         "/sys/bus/platform/drivers/${NET_SDIO_HOST_DRIVER:-sdhci}/unbind" 2>/dev/null || return 0
     echo "$NET_SDIO_HOST_DEVICE" > "$WIFI_HOST_SAVED"
@@ -219,11 +232,19 @@ wifi_load() {
     done
     # If unloading had to fall back to unbinding the SDIO functions,
     # rebind them now (if the module was not unloaded, this restores it).
+    # Replay a function unbind left by a previous wifi_unload.  The glue driver
+    # name is vendor specific (wlan_sdio here, bcmsdh_sdmmc on Broadcom), so try
+    # every sdio driver directory instead of hardcoding one - the hardcoded name
+    # only ever produced "No such file or directory" on this stack.  Binding an
+    # already-bound device just fails harmlessly.
     if [ -f "$WIFI_SDIO_SAVED" ]; then
-        while read -r name; do
-            [ -n "$name" ] || continue
-            echo "$name" > /sys/bus/sdio/drivers/bcmsdh_sdmmc/bind 2>/dev/null
-        done < "$WIFI_SDIO_SAVED"
+        for _drvpath in /sys/bus/sdio/drivers/*; do
+            [ -e "$_drvpath/bind" ] || continue
+            while read -r _dev; do
+                [ -n "$_dev" ] || continue
+                echo "$_dev" > "$_drvpath/bind" 2>/dev/null
+            done < "$WIFI_SDIO_SAVED"
+        done
         rm -f "$WIFI_SDIO_SAVED"
     fi
 }
@@ -235,8 +256,25 @@ wifi_unload() {
     # path cannot re-arm it; wifi_load restores it on resume.
     [ -n "${NET_DRIVER_MODULE:-}" ] || return 0
 
-    # dhd_stop is asynchronous; wait for the module refcount to drop.
-    # Built-in bcmdhd has a /sys/module entry but no refcnt; skip the
+    # Drop the SDIO function glue first: it holds a reference to the driver
+    # module, so rmmod cannot succeed while the card is still bound to it
+    # (refcnt pinned at 1, rmmod answers "Try again").  The glue driver name is
+    # vendor specific (wlan_sdio here, bcmsdh_sdmmc on Broadcom), so discover it
+    # from each card's uevent instead of hardcoding one.
+    if [ -d /sys/bus/sdio/devices ]; then
+        : > "$WIFI_SDIO_SAVED"
+        for d in /sys/bus/sdio/devices/*; do
+            [ -e "$d" ] || continue
+            drv=$(sed -n 's/^DRIVER=//p' "$d/uevent" 2>/dev/null)
+            [ -n "$drv" ] || continue
+            name="${d##*/}"
+            echo "$name" >> "$WIFI_SDIO_SAVED"
+            echo "$name" > "/sys/bus/sdio/drivers/$drv/unbind" 2>/dev/null
+        done
+        sleep 1
+    fi
+
+    # dhd_stop is asynchronous; wait for the module refcount to drop.    # Built-in bcmdhd has a /sys/module entry but no refcnt; skip the
     # pointless wait and rmmod in that case.
     if [ -e "/sys/module/$NET_DRIVER_MODULE/refcnt" ]; then
         i=0
@@ -260,17 +298,61 @@ wifi_unload() {
     # re-arms the card IRQ/GPIO wake even with no function driver attached.
     wifi_host_unbind
 
-    if [ -d "/sys/module/$NET_DRIVER_MODULE" ] && [ -d /sys/bus/sdio/drivers/bcmsdh_sdmmc ]; then
-        : > "$WIFI_SDIO_SAVED"
+    # (Removed 2026-12-12: the old bcmsdh_sdmmc fallback below this point only
+    # ever ran on a Broadcom stack, which this vendor kernel does not build.
+    # The generic glue unbind + retry above covers the same ground here.)
+
+    # 2026-12-12: one last chance to really unload.  The function-driver unbind
+    # and the refcount wait can both lose a race with a slow dhd_stop, and a
+    # module left loaded pins the host controller: wifi_host_unbind refuses to
+    # pull it out (correctly - that wedges moal), so the session would end in
+    # the half-configured state seen after a cold start (moal in, sdc1 unbound,
+    # card powered).  Re-discover the glue driver and retry once.
+    if [ -e "/sys/module/$NET_DRIVER_MODULE" ] && [ -d /sys/bus/sdio/devices ]; then
         for d in /sys/bus/sdio/devices/*; do
             [ -e "$d" ] || continue
             drv=$(sed -n 's/^DRIVER=//p' "$d/uevent" 2>/dev/null)
-            [ "$drv" = "bcmsdh_sdmmc" ] || continue
-            name="${d##*/}"
-            echo "$name" >> "$WIFI_SDIO_SAVED"
-            echo "$name" > "/sys/bus/sdio/drivers/bcmsdh_sdmmc/unbind" 2>/dev/null
+            [ -n "$drv" ] || continue
+            echo "${d##*/}" > "/sys/bus/sdio/drivers/$drv/unbind" 2>/dev/null
         done
+        sleep 1
+        /system/bin/rmmod "$NET_DRIVER_MODULE" 2>/dev/null || \
+            rmmod "$NET_DRIVER_MODULE" 2>/dev/null
+        sleep 1
+        if [ -e "/sys/module/$NET_DRIVER_MODULE" ]; then
+            echo "wifi_unload: retry failed, $NET_DRIVER_MODULE still loaded" \
+                >>"$NET_DHCP_LOG" 2>/dev/null
+        fi
     fi
+
+    # Nobody can use the card once the module is gone, and a powered-but-idle
+    # SDIO card still draws current through every page-interval suspend.  Cut
+    # its supply here so "Wi-Fi off" really means "unpowered"; wifi_load powers
+    # it back on before the module is inserted again.
+    #
+    # Only ever cut power once the module is really gone: pulling the SDIO
+    # supply from under a still-loaded moal wedges it (refcnt pinned at 1,
+    # every later rmmod fails with "Try again" and the next load reads
+    # "Fail to read mp_regs").  dhd_stop is asynchronous, so give the refcount
+    # a second chance before deciding.
+    if [ -e "/sys/module/$NET_DRIVER_MODULE" ]; then
+        sleep 3
+        /system/bin/rmmod "$NET_DRIVER_MODULE" 2>/dev/null || \
+            rmmod "$NET_DRIVER_MODULE" 2>/dev/null
+    fi
+    if [ -n "${NET_WIFI_POWER_NODE:-}" ] && [ -e "$NET_WIFI_POWER_NODE" ]; then
+        if [ -e "/sys/module/$NET_DRIVER_MODULE" ]; then
+            echo "wifi_unload: $NET_DRIVER_MODULE still loaded, card left powered" \
+                >>"$NET_DHCP_LOG"
+        else
+            echo 0 > "$NET_WIFI_POWER_NODE" 2>/dev/null
+        fi
+    fi
+
+    # Last step, now that the driver is really gone: drop the idle SDIO host.
+    # An unbound controller is out of the PM list, so page-interval suspends no
+    # longer spend ~800 ms re-enumerating an unpowered card on every wake.
+    wifi_host_unbind
 }
 
 wifi_suspend() {

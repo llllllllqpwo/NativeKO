@@ -83,6 +83,9 @@
   "wpa_global": true,
   "wifi_power_node": "/sys/class/misc/sunxi-wlan/rf-ctrl/power_state",
   "wifi_scan_node": "/sys/class/misc/sunxi-wlan/rf-ctrl/scan_device",
+  "sdio_host_driver": "sunxi-mmc",
+  "sdio_host_device": "sdc1",
+  "power_off_on_down": true,
   "iface_renames": [
    "mlan0:wlan0",
    "wfd0:p2p0"

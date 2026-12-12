@@ -147,6 +147,7 @@ def main():
         "NET_SDIO_HOST_DRIVER": net.get("sdio_host_driver", ""),
         "NET_SDIO_HOST_DEVICE": net.get("sdio_host_device", ""),
         "NET_SUSPEND_UNLOAD": "1" if net.get("suspend_unload") else "0",
+        "NET_POWER_OFF_ON_DOWN": "1" if net.get("power_off_on_down") else "0",
 
         "HOST_BACKEND": host.get("backend", "none"),
         "HOST_STOP_SERVICES": join_list(host.get("stop", [])),

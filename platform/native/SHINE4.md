@@ -23,15 +23,23 @@ root 的 Android 8.1 电子墨水阅读器。目标只有一个：**把亮屏阅
 | 内存 | 869 MB 可用，1 GB 物理 |
 | KOReader | v2026.07.1，包名 `com.nativeko26`（与旧包可并行安装） |
 
-> **2026-12-12 状态变更：页间 STR 与超时挂起已默认关闭。**
-> 阅读中出现过页面卡死（翻页不回、触摸无反应，按电源键或插拔充电器后
-> 才补执行翻页）。`suspend.log` 显示 `mem` 入睡频繁失败后回退 `freeze`，
-> 而 `freeze` 没有触摸唤醒源：118 次 `request mem` 里 24 次走到
-> `mem failed, trying freeze`，其中一次 freeze 醒来用了 140 秒。
-> 因此 `canStandby = no`、`standby()` 与 RTC 后备闹钟删除，并一次性把
-> `auto_standby_timeout_seconds` / `auto_suspend_timeout_seconds` 写成 0。
-> 手动挂起（电源键 / 菜单）不受影响。下文第 3 节描述的是关闭前的实现，
-> 保留作为重新启用时的设计依据。
+> **2026-12-12 最终状态：页间 STR 保留（4 s）、走开 15 分钟进真挂起、
+> 页间路径永不回退 `freeze`。**
+>
+> 早期“读着读着卡死”（翻页不回、点屏无反应，按电源键或插拔充电器才补执行
+> 翻页）的根因不是 STR 本身，而是面板 XON 时序：vendor 库在每次刷新后
+> 3.15 s 才把 XON 拉低（dmesg `daymode XON OFF after 3150000 us` →
+> `_hrtint_xon_off() : XON=0`），而墨水屏 PMIC `jd9930`（i2c `1-0018`）在
+> XON 仍高时直接拒绝挂起（`waiting for XON off timing ,please retry suspend
+> later !!!`），一次被拒要付约 1 s 的 dpm 往返。旧代码随后回退 `freeze`，
+> 而 `freeze`（suspend-to-idle）既不切电源域、也没有触摸唤醒路径，于是画面
+> 停住、点屏无效，只能靠电源键或插拔充电器把它拽出来。
+>
+> 现在的处理：入睡前按“距最后一次面板刷新”的时间补足到 3.5 s
+> （`panel_settle_time()`，上限 2.5 s，下限 90 ms），仍失败则 300 ms × 3
+> 重试，**页间路径绝不回退 `freeze`**——被拒就当这次不睡。实机口径：
+> 连续阅读的 5 次小睡 `request mem` → `resumed state=mem` 全部一次成功，
+> `refused` 为 0。
 
 ## 结论先行
 
@@ -59,12 +67,12 @@ root 的 Android 8.1 电子墨水阅读器。目标只有一个：**把亮屏阅
 
 | | 电源键 / 走开 | 页间（阅读中） |
 | --- | --- | --- |
-| 触发 | 按电源键，或空闲到 Autosuspend 超时 | 停手约 4 s |
+| 触发 | 按电源键，或 **15 分钟无任何触摸**（`Device:standby` 里按墙钟判定） | 停手约 4 s |
 | 状态 | `echo mem > /sys/power/state` | 同左，但**触摸控制器保持工作** |
 | 屏保 | 有（内置封面屏保） | 无（画面保持，醒来还在原页） |
 | 前光 | 熄灭（`PowerD:beforeSuspend`） | 保持点亮 |
 | 触摸能否唤醒 | **不能**（硬约束：`a503` 深度睡眠 + rebind） | 能（依靠内核 `fts_ts` 的 gpio 唤醒） |
-| 唤醒后 | 走完整 `_resumeUI` | 直接回到阅读，补一次整屏重绘 |
+| 唤醒后 | 走完整 `_resumeUI` + 一次整屏刷新 | 直接回到阅读，**不额外重绘**（见“已知限制”） |
 
 电源键路径沿用上游 NativeKO 的“真挂起”：入睡前向触摸控制器写 `a503` 让它
 深度睡眠，醒来再 `unbind` → GPIO38 复位脉冲 → `bind`（`M.resume`），并重开
@@ -81,14 +89,22 @@ evdev fd。页间路径（`touch_wake=true`）**跳过**这两步——控制器
    会长时间没有新记录，属预期行为。
 
 2. **超时从菜单来，不写死**：`auto_standby_timeout_seconds`（4 s，页间）
-   与 `auto_suspend_timeout_seconds`（5 min，走开）都直接读
-   `settings.reader.lua`，即「设置 → 设备 → Autostandby / Autosuspend」。
+   与 `auto_suspend_timeout_seconds`（15 min = 900 s，走开）都直接读
+   `settings.reader.lua`，即「设置 → 设备 → Autostandby / Autosuspend」；
+   把它设成 0 就关掉对应那一种。
 
-3. **RTC 后备闹钟**：页间 STR 只能被输入结束，而 AutoSuspend 会按睡眠时长
-   平移自己的定时器，走开时“5 分钟”永远到不了。所以 `standby` 入睡前按剩余
-   时间武装 `rtc0/wakealarm`，醒来用 `os.time() >= alarm_at` 判定是闹钟叫的
-   还是手指叫的；闹钟叫的则升级成带屏保的真挂起。已实机验证：闹钟确实能把
-   SoC 从 STR 叫醒（日志 `standby backstop fired, escalating to suspend`）。
+3. **走开判定放在 `standby` 里，不用 AutoSuspend 的定时器**：那个定时器走
+   单调钟（`time.now()`），而 4 s 小睡期间单调钟不走，所以“15 分钟”永远
+   到不了。改为每次准备入睡前用墙钟 `os.time() - _last_input_at` 判断，
+   到点就 `nextTick(onPowerEvent, "Suspend")` 交给电源键那条完整路径。
+   走开路径的 mem 若三次都失败并回退 `freeze`，因为此时触摸已经 `a503`
+   深睡、本来就要电源键唤醒，所以仍可接受。
+
+4. **入睡前等 XON 窗口**：`panel_settle_time()` 钩住 `UIManager._repaint`
+   记录最后一帧时间（钩子在 `Device:setEventHandlers` 里就装上，否则会话
+   第一次小睡没有时间戳、只补 90 ms，必然被 PMIC 拒一次），写
+   `/sys/power/state` 前补足到 3.5 s。fts 时间是定点数，3.15 s 用
+   `time.s(3) + time.ms(500)` 拼，不要直接传 3.15。
 
 4. **`UIManager:suspend()` 必须自己接**（`Device:setEventHandlers` 覆写）：
    通用实现的 `Suspend` 事件只调 `powerd:beforeSuspend()`（调暗前光），从不
@@ -113,7 +129,22 @@ evdev fd。页间路径（`touch_wake=true`）**跳过**这两步——控制器
    `/sys/class/net/<iface>/operstate`，只有非 `down` 才拆。`wifi_keep_on_suspend`
    为 `false` 的 profile 下这是净收益。
 
-9. **诊断开关**：`/sdcard/koreader26/diag` 存在时才写详细日志（`idle check`、
+9. **WLAN 的 SDIO 主机要解绑**：本机 mmc 编号与控制器不对应——`mmc0`→`sdc0`
+   (eMMC)、`mmc1`→`sdc2`（空 SD 槽）、`mmc2`→**`sdc1`（WLAN 的 SDIO 主机）**。
+   不开 Wi-Fi 时卡已断电（`rf-ctrl/power_state=0`），但 `sdc1` 仍留在 PM 列表
+   里，每次唤醒都要枚举一张不通电的卡：`resume of devices complete after
+   1058.507 msecs`，其中 806 ms 全花在 mmc2 的 `error -110 during resume`。
+   把主机解绑（`echo sdc1 > /sys/bus/platform/drivers/sunxi-mmc/unbind`）后
+   唤醒降到 **24.5 / 20.3 ms**。解绑由 `wifi_unload()` 末尾做，`wifi_load()`
+   开头按“控制器存在但没被驱动接管”重新 bind，所以手动解绑不会让 Wi-Fi
+   起不来；`wifi_host_unbind()` 有护栏：`moal` 还在就拒绝拆（拆了会
+   `Fail to read mp_regs` 楔死）。
+
+   顺带把 `moal` 长期 `refcnt=1`、`rmmod` 报 `Try again` 的老问题解决了：
+   持有引用的是 SDIO 函数驱动（本机叫 `wlan_sdio`，不是脚本里原本硬编码的
+   `bcmsdh_sdmmc`），从每张卡的 `uevent` 读 `DRIVER=` 通用解绑后 refcnt 归 0。
+
+10. **诊断开关**：`/sdcard/koreader26/diag` 存在时才写详细日志（`idle check`、
    `standby skipped`、锁释放、wakeup_sources 转储等），每 60 秒复查一次，
    可热开关。无条件写的只有每个周期两行（`request mem` / `resumed state=mem`）
    和失败/报错，且 `suspend.log` 有 256 KiB 滚动上限。
@@ -147,11 +178,17 @@ evdev fd。页间路径（`touch_wake=true`）**跳过**这两步——控制器
 - **3.8 %/h 是推算值**。设备常插 USB（`current_now` 是充电值），没有做过
   拔线电流表实测；14.3 mA / 143 mA 两个基线是实测的。
 - **窜页概率约 2 %**：点击恰好落在“已写入 mem 但还没真正断点”的窗口里时，
-  第一次点击可能只唤醒而不翻页，或连翻两页。缓解手段是入睡前 `usleep(90 ms)`
-  稳定、唤醒后 `setDirty("all","ui") + forceRePaint()`、以及 0.30 s 的
-  唤醒护栏（只保留第一个唤醒点击，丢掉紧随其后的重复）。日志里
-  `post-standby waking tap kept` / `duplicate tap dropped` 长期为 0，说明
-  这道护栏很少真正触发。
+  第一次点击可能只唤醒而不翻页，或连翻两页。缓解手段是入睡前等足 XON 窗口
+  （3.5 s）、以及 0.30 s 的唤醒护栏（只保留第一个唤醒点击，丢掉紧随其后的
+  重复）。日志里 `post-standby waking tap kept` / `duplicate tap dropped`
+  长期为 0，说明这道护栏很少真正触发。
+- **唤醒后不再补重绘**。旧代码在每次唤醒后烧一次 8×8 占位刷新，理由是
+  “EBC 会吞掉第一帧”；源码与 dmesg 都否定了这个前提：
+  `eink_update_image()` 在 `suspend_state` 非 0 时走 `__wrn`（永远打印）
+  并 `return 0`，而本 boot 的 dmesg 里 `eink is suspend` 命中 0 次。
+- **按电源键后约 6–8 s 才真正入睡**：屏保的整屏刷新阻塞事件循环，之后的
+  1 s 延迟定时才发 `mem`。这段窗口内再按一次电源键等于取消挂起（走
+  `from_suspend=false` 的关屏保路径）。
 - **前光在页间 STR 期间是亮的**（进入 STR 不调 `PowerD:beforeSuspend`）。
   这是刻意的：点屏即醒需要面板状态不变。走开升级为真挂起时才会熄灭。
 - 看门狗 `timeout=16` 且 `nowayout=1`，profile 里 `suspend_wait_timeout=8`，
@@ -168,13 +205,13 @@ evdev fd。页间路径（`touch_wake=true`）**跳过**这两步——控制器
 | `base/ffi/framebuffer_sunxi.lua`、`framebuffer_ion.lua` | sunxi `disp`/`ion` 直显绑定 |
 | `base/ffi/sunxi_kobo_h.lua`、`ion_kobo_h.lua` | 上面两个 `ffi.cdef` 的头声明 |
 | `frontend/device/native/ko_compat.lua` | 2024/2026 两套 KOReader 设备 API 的兼容垫片 |
-| `frontend/device/native/device.lua` | 双模 STR：`standby`、`_idleSuspendLimit`、RTC 后备、`setEventHandlers`、`supportsScreensaver`、LED |
+| `frontend/device/native/device.lua` | 双模 STR：`standby`、走开判定、`panel_settle_time`、`setEventHandlers`、`supportsScreensaver`、LED |
 | `frontend/device/native/powerd.lua` | `beforeSuspend` / `afterResume` 的前光降档与恢复 |
-| `frontend/device/native/suspend/android_wakeup_count.lua` | `touch_wake` 双模、Wi-Fi 守卫、锁回收、日志滚动、diag |
-| `platform/native/core/session.sh` | cgroup 迁移、`oom_score_adj`、`--no-stop`、`EXT_FONT_DIR`、`NATIVE_BIN` |
+| `frontend/device/native/suspend/android_wakeup_count.lua` | `touch_wake` 双模、XON 等待与 3 次重试、页间不回退 `freeze`、Wi-Fi 守卫、锁回收、日志滚动、diag |
+| `platform/native/core/session.sh` | cgroup 迁移、`oom_score_adj`、`--no-stop`、`EXT_FONT_DIR`、`NATIVE_BIN`、`wifi-down` 条件卸载 |
 | `platform/native/core/start-session.sh` | `--no-stop` 透传、`pwd` 兜底 |
 | `platform/native/drivers/pm/android_wakeup_count.sh` | 框架停与不停两种模式下的锁/RTC 处理 |
-| `platform/native/drivers/wifi/wpa_supplicant_android.sh` | iface 重命名、`wifi_power_node`、`wifi_suspend` |
+| `platform/native/drivers/wifi/wpa_supplicant_android.sh` | iface 重命名、`wifi_power_node`、SDIO 函数驱动解绑与重试 rmmod、主机控制器 bind/unbind、`wifi_suspend` |
 | `platform/native/tools/profilegen.py` | 新增 `wifi_power_node` / `wifi_scan_node` / `iface_renames` / `native_bin` 字段 |
 | `platform/native-harness/run-native.sh` | `KO_NATIVE_NO_STOP` |
 | `platform/android/nativeko/build.sh` | 包名/标签/产物/资产版本/启动器名/overlay/预置 tar 参数化 |

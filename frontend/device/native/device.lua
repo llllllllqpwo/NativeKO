@@ -106,15 +106,11 @@ local Device = Generic:extend{
     hasOTAUpdates = no,
     hasExitOptions = yes,
     canSuspend = (pw.model and pw.model ~= "none") and yes or no,
-    -- Automatic standby is disabled.  The inter-page STR (4s idle -> mem) was
-    -- reported freezing mid-read: the page turn queues, the panel does not move
-    -- and touch does nothing until a hardware wake (power key or charger) comes
-    -- in, after which the queued turn runs.  That is the STR resume path, so
-    -- the whole automatic-sleep family is off until it is understood: no
-    -- standby, no timer-driven suspend.  Manual suspend (power key, menu) is
-    -- untouched.  canStandby = no also keeps the autosuspend plugin from even
-    -- registering an AllowStandby handler.
-    canStandby = no,
+    -- Inter-page autostandby: STR with the touch controller left active so a
+    -- tap wakes the reader (kernel fts driver enables gpio_wakeup).  Power
+    -- button suspend stays a503-deep-sleep (no touch wake).  This device can
+    -- enter STR while charging, so allow standby plugged in too.
+    canStandby = (pw.model and pw.model ~= "none") and yes or no,
     canPowerSaveWhileCharging = yes,
     canPowerOff = yes,
     canReboot = no,
@@ -219,17 +215,44 @@ function Device:init()
     -- current UI rotation plus the panel's raw-touch offset.  A raw-axis
     -- swap/invert is handled separately by the input quirks below.
     G_reader_settings:saveSetting("closed_rotation_mode", 0)
-    -- Kill the automatic sleep timers once, on installs that still carry the
-    -- values the earlier builds seeded (4s standby, 5min suspend).  The
-    -- autosuspend plugin treats <= 0 as disabled, and honours these settings on
-    -- every boot, so this is the single switch that has to be right.  A later
-    -- menu choice (re-enabling) is preserved: the flag is written once.
-    if not G_reader_settings:readSetting("nativeko_autosleep_off") then
-        G_reader_settings:saveSetting("auto_standby_timeout_seconds", 0)
-        G_reader_settings:saveSetting("auto_suspend_timeout_seconds", 0)
-        G_reader_settings:saveSetting("nativeko_autosleep_off", true)
-        logger.info("device/native: automatic standby/suspend disabled")
+    -- Enable inter-page autostandby by default (4s idle -> STR, tap wakes).
+    -- 4s is deliberate: reading means sitting on one page for tens of seconds,
+    -- so the inter-page sleep is where the energy is saved.  The friction it
+    -- used to cause (a lost tap, then several pages at once) was an input
+    -- timing bug at the STR boundary, fixed in the frame guard below, not a
+    -- reason to raise the threshold.
+    -- One-time migration: the upstream plugin persists -1 ("not opted in") to
+    -- settings.reader.lua on first save, so a nil-only seed would never fire on
+    -- an existing install.  Force the value once, flag it, then honour any
+    -- later menu choice (including an explicit disable) on every subsequent boot.
+    if not G_reader_settings:readSetting("nativeko_standby_seeded") then
+        G_reader_settings:saveSetting("auto_standby_timeout_seconds", 4)
+        G_reader_settings:saveSetting("nativeko_standby_seeded", true)
     end
+    -- 2026-12-12: keep the inter-page standby, drop the 3 day auto-shutdown.
+    -- auto_standby is re-asserted to 4s because an earlier build zeroed it
+    -- while rolling the whole timer family back.
+    if not G_reader_settings:readSetting("nativeko_timers_off") then
+        G_reader_settings:saveSetting("auto_standby_timeout_seconds", 4)
+        G_reader_settings:saveSetting("autoshutdown_timeout_seconds", 0)
+        G_reader_settings:saveSetting("nativeko_timers_off", true)
+        logger.info("device/native: auto-shutdown disabled, standby kept")
+    end
+    -- Walk-away sleep: 15 minutes with no touch at all is "the reader put the
+    -- device down", and that is when we hand over to the real suspend (the
+    -- power-key path: screensaver, touch a503 deep sleep, mem).  This is NOT
+    -- the old timer that fired mid-read: the page-interval standby is 4s, so
+    -- the check runs from Device:standby just before each nap, on the wall
+    -- clock, which keeps counting across naps.  Setting the timeout to 0 in
+    -- the menu disables it again.
+    if not G_reader_settings:readSetting("nativeko_walkaway_seeded") then
+        G_reader_settings:saveSetting("auto_suspend_timeout_seconds", 900)
+        G_reader_settings:saveSetting("nativeko_walkaway_seeded", true)
+        logger.info("device/native: walk-away suspend 900s enabled")
+    end
+    -- Idle clock base: os.time() is wall clock, so it keeps counting while
+    -- the SoC sits in a page-interval nap.
+    self._last_input_at = os.time()
     self.screen.getTouchRotation = function()
         return (4 + self.screen:getRotationMode()
                     + (disp.touch_rotation or 0)) % 4
@@ -347,9 +370,23 @@ function Device:init()
     -- a tracking/slot id but no coordinates yet.  Feed the gesture detector
     -- only complete frames: an active slot without x/y would otherwise crash
     -- Contact:getPath (e.g. "attempt to perform arithmetic on field 'x'").
+    --
+    -- The same wrapper enforces the post-standby tap guard.  A STR resume
+    -- takes a moment, and the tap that wakes the SoC plus an impatient second
+    -- tap both land in one burst; that is what turned one intended page turn
+    -- into several.  Keep the first tap of the burst (so waking *does* turn
+    -- the page) and swallow the rest until the finger is lifted.
     do
         local dev = self
         local inner_handle_touch = self.input.handleTouchEv
+        local function frame_has_active_slot(input)
+            for _, slot in pairs(input.MTSlots or {}) do
+                if slot.id ~= nil and slot.id ~= -1 then
+                    return true
+                end
+            end
+            return false
+        end
         self.input.handleTouchEv = function(input, ev)
             if ev.type == C.EV_SYN and ev.code == C.SYN_REPORT then
                 local incomplete = false
@@ -363,6 +400,47 @@ function Device:init()
                 if incomplete then
                     input:newFrame()
                     return
+                end
+
+                local now = time.now()
+                local now_s = os.time()
+                -- Remember when the reader last touched the screen: the
+                -- inter-page standby uses it to know how long the device has
+                -- really been idle, so the autosuspend deadline keeps running
+                -- across standby cycles instead of being frozen by
+                -- AutoSuspend's shiftScheduledTasksBy().  Whole seconds, to
+                -- match the timeout setting (see the idle check in standby).
+                dev._last_input_at = now_s
+                if dev._standby_guard_until and now < dev._standby_guard_until then
+                    if dev._standby_dropping then
+                        -- Still inside the extra tap: discard until release.
+                        if not frame_has_active_slot(input) then
+                            dev._standby_dropping = false
+                        end
+                        input:newFrame()
+                        return
+                    end
+                    if frame_has_active_slot(input) then
+                        dev._standby_guard_taps = (dev._standby_guard_taps or 0) + 1
+                        if dev._standby_guard_taps > 1 then
+                            dev._standby_dropping = true
+                            logger.info("device/native: post-standby duplicate tap dropped")
+                            input:newFrame()
+                            return
+                        end
+                        logger.info("device/native: post-standby waking tap kept")
+                    end
+                elseif dev._standby_wake_log_until and now < dev._standby_wake_log_until
+                    and frame_has_active_slot(input) then
+                    logger.info(string.format(
+                        "device/native: tap frame after wake, slots=%d",
+                        (function()
+                            local n = 0
+                            for _, s in pairs(input.MTSlots or {}) do
+                                if s.id ~= nil and s.id ~= -1 then n = n + 1 end
+                            end
+                            return n
+                        end)()))
                 end
             end
             return inner_handle_touch(input, ev)
@@ -389,6 +467,22 @@ function Device:setEventHandlers(uimgr)
     if not UIManager then return end
     UIManager.event_handlers.Suspend = function()
         self:onPowerEvent("Suspend")
+    end
+    -- Install the paint-time hook here rather than lazily in the first
+    -- Device:standby(): _repaint is already defined by now, no circular
+    -- require is involved (the instance is handed to us), and every repaint
+    -- from the very first screen on gets latched.  Without this the first nap
+    -- of a session had no paint timestamp, settled only 90 ms and asked for
+    -- mem inside the panel's 3150 ms XON window, i.e. got refused once and
+    -- cost the user a ~1s freeze.
+    local orig_repaint = UIManager._repaint
+    if orig_repaint and not UIManager._nativeko_paint_hooked then
+        UIManager._repaint = function(mgr, ...)
+            local ret = orig_repaint(mgr, ...)
+            mgr._nativeko_last_paint = time.now()
+            return ret
+        end
+        UIManager._nativeko_paint_hooked = true
     end
 end
 
@@ -667,6 +761,162 @@ function Device:resume()
     logger.info("device/native: screensaver closed (no suspend)")
 end
 
+-- The vendor EBC library powers the panel down (XON=0) 3150 ms after the last
+-- image was queued: dmesg shows "daymode XON OFF after 3150000 us" followed by
+-- "_hrtint_xon_off() : XON=0" exactly 3150 ms later.  The jd9930 PMIC refuses
+-- to suspend while XON is still high -- "waiting for XON off timing, please
+-- retry suspend later !!!" -- and each refusal costs a full dpm round trip
+-- (~1 s of frozen UI plus an SD card power cycle).  Remember when the last
+-- panel update was queued and spend the rest of that window awake instead of
+-- asking for mem too early.
+-- fts times are fixed point: build 3.5 s out of whole seconds + ms rather than
+-- passing 3.15 through time.s(), which cannot be encoded exactly.
+local PANEL_XON_OFF_TARGET = time.s(3) + time.ms(500)
+local PANEL_SETTLE_BASE = time.ms(90)
+local PANEL_SETTLE_MAX = time.s(2.5)
+
+local function panel_settle_time()
+    local UIManager = require("ui/uimanager")
+    if not UIManager._nativeko_paint_hooked then
+        local orig_repaint = UIManager._repaint
+        UIManager._repaint = function(self, ...)
+            local ret = orig_repaint(self, ...)
+            self._nativeko_last_paint = time.now()
+            return ret
+        end
+        UIManager._nativeko_paint_hooked = true
+    end
+    local settle = PANEL_SETTLE_BASE
+    local last_paint = UIManager._nativeko_last_paint
+    if last_paint then
+        local since = time.now() - last_paint
+        if since < PANEL_XON_OFF_TARGET then
+            settle = PANEL_XON_OFF_TARGET - since
+        end
+    end
+    if settle > PANEL_SETTLE_MAX then
+        settle = PANEL_SETTLE_MAX
+    end
+    return settle
+end
+
+-- Inter-page autostandby: enter STR with the touch controller left active
+-- (touch_wake=true), so a tap resumes reading directly.  Called by
+-- AutoSuspend:AllowStandbyHandler from within waitForEvents; input stays
+-- enabled.  Unlike Device:suspend this does NOT use the screensaver flow.
+-- max_duration is unused: standby is woken by a tap or not at all, we never
+-- arm a timer for it.  The a503 deep-sleep / rebind reset pair is skipped on
+-- both halves so the active touch controller is never hard-reset.
+function Device:standby(max_duration)
+    if not self.suspend_driver then return end
+    -- A refused mem leaves the device awake; the plugin asks again on its next
+    -- tick, and retrying every few seconds just burns CPU and log space.  Back
+    -- off so a failing transition does not turn into a busy loop.
+    local now_f = time.now()
+    if self._standby_backoff_until and now_f < self._standby_backoff_until then
+        self.last_standby_time = 0
+        self.total_standby_time = self.total_standby_time or 0
+        return
+    end
+    -- Never standby while the screensaver is up: that state is the handover to
+    -- a real suspend (a503 + rebind).  Sleeping into STR there would skip it.
+    if self._power_state ~= "awake" then
+        return
+    end
+    -- Only ever standby while the reader sits on a page with nothing on top of
+    -- it.  In menus, dialogs and the file manager the UI is actively being used
+    -- and a suspend/resume in the middle of it buys nothing but latency, so bail
+    -- out and let AutoSuspend re-check in a few seconds.  The window stack tells
+    -- us exactly that: one window => no menu/dialog is open, and it must be the
+    -- reader view (only ReaderView exposes .document).
+    do
+        local UIManager = require("ui/uimanager")
+        local stack = UIManager._window_stack or {}
+        local base = stack[1] and stack[1].widget
+        local reading = (#stack == 1) and base and base.document ~= nil
+        if not reading then
+            if diag() and self._standby_skip_logged ~= true then
+                self._standby_skip_logged = true
+                logger.info(string.format(
+                    "device/native: standby skipped (windows=%d, reader=%s)",
+                    #stack, tostring(base ~= nil and base.document ~= nil)))
+            end
+            -- AutoSuspend reads these right after we return.
+            self.last_standby_time = 0
+            self.total_standby_time = self.total_standby_time or 0
+            return
+        end
+        self._standby_skip_logged = false
+    end
+    -- Walk-away: no touch at all for the whole timeout means the device was
+    -- put down, so stop napping and do the real suspend instead - exactly what
+    -- the power key does (screensaver, a503 deep sleep, mem; wake by power
+    -- key).  Measured on the wall clock, so the naps in between count.
+    do
+        local idle_limit = tonumber(G_reader_settings:readSetting(
+            "auto_suspend_timeout_seconds", 900)) or 0
+        local last_input = self._last_input_at
+        if idle_limit > 0 and last_input then
+            local idle = os.time() - last_input
+            if idle >= idle_limit then
+                logger.info(string.format(
+                    "device/native: idle %ds >= %ds, real suspend instead of nap",
+                    idle, idle_limit))
+                -- AutoSuspend reads these right after we return; leaving a
+                -- stale value would shift the task queue by the last nap.
+                self.last_standby_time = 0
+                self.total_standby_time = self.total_standby_time or 0
+                -- Defer by one tick: we are inside UIManager's standby
+                -- transition and must not show a screensaver under its feet.
+                local UIManager = require("ui/uimanager")
+                UIManager:nextTick(self.onPowerEvent, self, "Suspend")
+                return
+            end
+        end
+    end
+    -- No RTC backstop for the nap itself: a page-interval standby is woken by
+    -- a tap and by nothing else.  The walk-away case is handled above.
+    local alarm_at = nil
+    if diag() then
+        logger.info("device/native: standby enter (touch_wake)"
+            .. (alarm_at and (" alarm in " .. (alarm_at - os.time()) .. "s") or ""))
+    end
+    local standby_time = time.boottime_or_realtime_coarse()
+    -- Wait out the panel's XON-off window before asking for mem: a request the
+    -- PMIC sees while XON is still high is refused outright (see above).
+    local settle = panel_settle_time()
+    pcall(function()
+        require("ffi/util").usleep(math.floor(settle / time.s(1) * 1000000))
+    end)
+    if diag() then
+        logger.info(string.format("device/native: standby settle %.0f ms",
+            settle / time.s(1) * 1000))
+    end
+    local ok = self.suspend_driver.suspend(self, pw, disp, net, true, alarm_at)
+    self.last_standby_time = time.boottime_or_realtime_coarse() - standby_time
+    self.total_standby_time = (self.total_standby_time or 0)
+        + self.last_standby_time
+    if ok then
+        self.suspend_driver.resume(self, pw, disp, net, true)
+        -- No repaint here on purpose.  The old code burned one refresh after
+        -- every wake on the theory that the EBC silently drops the first one
+        -- (eink_update_image() returns 0 when suspend_state is set).  dmesg
+        -- disproves it: "eink is suspend(...), don't update" never appears, and
+        -- that branch uses __wrn (always printed), so nothing gets dropped and
+        -- the extra refresh was pure cost.
+        -- Keep one waking tap, drop the impatient extras it triggers.  The
+        -- window is short enough not to affect normal reading taps.
+        self._standby_guard_until = time.now() + 0.30
+        self._standby_guard_taps = 0
+        self._standby_dropping = false
+        self._standby_wake_log_until = time.now() + 2
+        if diag() then logger.info("device/native: standby woke") end
+    else
+        self._standby_backoff_until = time.now() + time.s(30)
+        logger.warn("device/native: standby refused/aborted, backing off 30s")
+    end
+end
+
 -- UIManager signals whether standby is currently allowed (background jobs
 -- pair preventStandby/allowStandby).  The actual gating is the UIManager
 -- counter; we just record the state for diagnostics.
@@ -696,6 +946,10 @@ function Device:_resumeUI(from_suspend)
     end
     local function finish_resume()
         logger.info("device/native: resume UI finished")
+        -- A wake is user activity: restart the idle clock from here, otherwise
+        -- the time spent before the sleep would immediately count against the
+        -- autosuspend deadline again.
+        self._last_input_at = os.time()
         self:_setPowerState("awake")
     end
     logger.info("device/native: resumeUI screensaver close begin")

@@ -110,6 +110,21 @@ local function write_sysfs(path, value)
     return ffiUtil.writeToSysfs(tostring(value), path)
 end
 
+-- Same write, but never complains.  ffiUtil.writeToSysfs prints
+-- "Cannot write `x` to file `y`" on failure, and releasing a stale wake lock
+-- is speculative: the name is listed in /sys/power/wake_lock but the wakeup
+-- source behind it may already be gone, and the kernel then answers EINVAL
+-- ("KeyEvents" does exactly that here, once per sleep).  A lock that is not
+-- there needs no release, so stay quiet about it.
+local function write_sysfs_quiet(path, value)
+    if not path or path == "" then return false end
+    local f = io.open(path, "w")
+    if not f then return false end
+    local ok = f:write(tostring(value))
+    f:close()
+    return ok ~= nil
+end
+
 -- Status LED.  Nothing in the stopped Android framework turns it off, and the
 -- kernel keeps the LED classdev enabled across mem, so the power light stays
 -- lit for the whole sleep unless we clear it ourselves.  Read the current
@@ -175,7 +190,7 @@ local function release_other_locks(pw, keep)
     end
     for name in pairs(names) do
         if name ~= keep then
-            if write_sysfs("/sys/power/wake_unlock", name) then
+            if write_sysfs_quiet("/sys/power/wake_unlock", name) then
                 vlog("released lock " .. name)
             end
         end
@@ -209,10 +224,43 @@ local function for_each_unbind(pw, action)
 end
 
 
-local function suspend_state(pw)
+-- Why a refused write is worth retrying: the jd9930 PMIC (i2c bus 1, addr
+-- 0x18, last_failed_dev 1-0018) refuses to suspend until the panel's XON rail
+-- is low, and says so in dmesg:
+--   PMIC0: enter to sleep
+--   waiting for XON off timing ,please retry suspend later !!!
+--   dpm_run_callback(): i2c_device_pm_suspend+0x0/0x48 returns -1
+-- One driver refusing aborts the whole transition, so the write fails with
+-- -EBUSY and nothing sleeps.  The caller already waits out the panel's
+-- 3150 ms XON-off window, so these retries are the last-resort cover for a
+-- request that still landed early; space them out instead of hammering.
+local SUSPEND_ATTEMPTS = 3
+local SUSPEND_RETRY_US = 300 * 1000
+
+local function suspend_state(pw, allow_fallback)
     local state = pw.suspend_state or "mem"
-    if write_sysfs("/sys/power/state", state) then
-        return state
+    for attempt = 1, SUSPEND_ATTEMPTS do
+        if write_sysfs("/sys/power/state", state) then
+            if attempt > 1 then
+                log(state .. " entered on attempt " .. attempt)
+            end
+            return state
+        end
+        if attempt < SUSPEND_ATTEMPTS then
+            log(string.format("%s refused (attempt %d/%d), retrying",
+                state, attempt, SUSPEND_ATTEMPTS))
+            pcall(function() ffiUtil.usleep(SUSPEND_RETRY_US) end)
+        end
+    end
+    -- A fallback state is only safe where the wake sources are the ones the
+    -- user will reach for.  "freeze" (suspend-to-idle) keeps the touch IRQ
+    -- masked, so in the inter-page path it is indistinguishable from a hang:
+    -- the reader sits on a page that will not turn until a key or the charger
+    -- wakes it.  Never take it there - a refused mem just means no sleep.
+    if allow_fallback == false then
+        log(string.format("%s failed after %d attempts, no fallback in this path",
+            state, SUSPEND_ATTEMPTS))
+        return nil
     end
     local fallback = pw.suspend_fallback
     if fallback and fallback ~= "" and fallback ~= state then
@@ -288,7 +336,7 @@ function M.suspend(device, pw, disp, net, touch_wake, alarm_at)
         vlog("led off " .. led_node(pw))
     end
 
-    local state = suspend_state(pw)
+    local state = suspend_state(pw, not touch_wake)
 
     -- Reached only after resume (or after a failed/aborted request).
     for_each_unbind(pw, "bind")
