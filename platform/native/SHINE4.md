@@ -23,6 +23,16 @@ root 的 Android 8.1 电子墨水阅读器。目标只有一个：**把亮屏阅
 | 内存 | 869 MB 可用，1 GB 物理 |
 | KOReader | v2026.07.1，包名 `com.nativeko26`（与旧包可并行安装） |
 
+> **2026-12-12 状态变更：页间 STR 与超时挂起已默认关闭。**
+> 阅读中出现过页面卡死（翻页不回、触摸无反应，按电源键或插拔充电器后
+> 才补执行翻页）。`suspend.log` 显示 `mem` 入睡频繁失败后回退 `freeze`，
+> 而 `freeze` 没有触摸唤醒源：118 次 `request mem` 里 24 次走到
+> `mem failed, trying freeze`，其中一次 freeze 醒来用了 140 秒。
+> 因此 `canStandby = no`、`standby()` 与 RTC 后备闹钟删除，并一次性把
+> `auto_standby_timeout_seconds` / `auto_suspend_timeout_seconds` 写成 0。
+> 手动挂起（电源键 / 菜单）不受影响。下文第 3 节描述的是关闭前的实现，
+> 保留作为重新启用时的设计依据。
+
 ## 结论先行
 
 | 场景 | 电流 | 折算 |
