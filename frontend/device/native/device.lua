@@ -215,25 +215,29 @@ function Device:init()
     -- current UI rotation plus the panel's raw-touch offset.  A raw-axis
     -- swap/invert is handled separately by the input quirks below.
     G_reader_settings:saveSetting("closed_rotation_mode", 0)
-    -- Enable inter-page autostandby by default (4s idle -> STR, tap wakes).
-    -- 4s is deliberate: reading means sitting on one page for tens of seconds,
-    -- so the inter-page sleep is where the energy is saved.  The friction it
-    -- used to cause (a lost tap, then several pages at once) was an input
-    -- timing bug at the STR boundary, fixed in the frame guard below, not a
-    -- reason to raise the threshold.
+    -- Enable inter-page autostandby by default (3.6s idle -> STR, tap wakes).
+    -- 3.6s is the optimum for this panel: the vendor EBC needs 3.5s after the
+    -- last refresh before XON falls, and panel_settle_time() spends whatever
+    -- is left of that window.  Anything below 3.5 just moves the wait from
+    -- idle into the settle usleep (same total, worse tap latency); anything
+    -- above 3.6 adds a full extra idle second with no XON benefit.  3.6 keeps
+    -- a 100ms margin so the repaint timestamp jitter cannot tip settle into a
+    -- PMIC refusal.  The friction it used to cause (a lost tap, then several
+    -- pages at once) was an input timing bug at the STR boundary, fixed in the
+    -- frame guard below, not a reason to raise the threshold.
     -- One-time migration: the upstream plugin persists -1 ("not opted in") to
     -- settings.reader.lua on first save, so a nil-only seed would never fire on
     -- an existing install.  Force the value once, flag it, then honour any
     -- later menu choice (including an explicit disable) on every subsequent boot.
     if not G_reader_settings:readSetting("nativeko_standby_seeded") then
-        G_reader_settings:saveSetting("auto_standby_timeout_seconds", 4)
+        G_reader_settings:saveSetting("auto_standby_timeout_seconds", 3.6)
         G_reader_settings:saveSetting("nativeko_standby_seeded", true)
     end
     -- 2026-12-12: keep the inter-page standby, drop the 3 day auto-shutdown.
-    -- auto_standby is re-asserted to 4s because an earlier build zeroed it
+    -- auto_standby is re-asserted to 3.6s because an earlier build zeroed it
     -- while rolling the whole timer family back.
     if not G_reader_settings:readSetting("nativeko_timers_off") then
-        G_reader_settings:saveSetting("auto_standby_timeout_seconds", 4)
+        G_reader_settings:saveSetting("auto_standby_timeout_seconds", 3.6)
         G_reader_settings:saveSetting("autoshutdown_timeout_seconds", 0)
         G_reader_settings:saveSetting("nativeko_timers_off", true)
         logger.info("device/native: auto-shutdown disabled, standby kept")
@@ -411,16 +415,23 @@ function Device:init()
                 -- AutoSuspend's shiftScheduledTasksBy().  Whole seconds, to
                 -- match the timeout setting (see the idle check in standby).
                 dev._last_input_at = now_s
+                local active = frame_has_active_slot(input)
+                local was_active = dev._standby_prev_active and true or false
+                dev._standby_prev_active = active
                 if dev._standby_guard_until and now < dev._standby_guard_until then
                     if dev._standby_dropping then
                         -- Still inside the extra tap: discard until release.
-                        if not frame_has_active_slot(input) then
+                        if not active then
                             dev._standby_dropping = false
                         end
                         input:newFrame()
                         return
                     end
-                    if frame_has_active_slot(input) then
+                    -- Count a tap only on the rising edge (no contact -> contact).
+                    -- One tap spans many frames (down, moves, up); counting
+                    -- frames would mistake the second move for a second tap and
+                    -- swallow the whole gesture, leaving the wake tap dead.
+                    if active and not was_active then
                         dev._standby_guard_taps = (dev._standby_guard_taps or 0) + 1
                         if dev._standby_guard_taps > 1 then
                             dev._standby_dropping = true
@@ -430,17 +441,6 @@ function Device:init()
                         end
                         logger.info("device/native: post-standby waking tap kept")
                     end
-                elseif dev._standby_wake_log_until and now < dev._standby_wake_log_until
-                    and frame_has_active_slot(input) then
-                    logger.info(string.format(
-                        "device/native: tap frame after wake, slots=%d",
-                        (function()
-                            local n = 0
-                            for _, s in pairs(input.MTSlots or {}) do
-                                if s.id ~= nil and s.id ~= -1 then n = n + 1 end
-                            end
-                            return n
-                        end)()))
                 end
             end
             return inner_handle_touch(input, ev)
@@ -906,10 +906,10 @@ function Device:standby(max_duration)
         -- the extra refresh was pure cost.
         -- Keep one waking tap, drop the impatient extras it triggers.  The
         -- window is short enough not to affect normal reading taps.
-        self._standby_guard_until = time.now() + 0.30
+        self._standby_guard_until = time.now() + time.s(0.30)
         self._standby_guard_taps = 0
         self._standby_dropping = false
-        self._standby_wake_log_until = time.now() + 2
+        self._standby_prev_active = false
         if diag() then logger.info("device/native: standby woke") end
     else
         self._standby_backoff_until = time.now() + time.s(30)
